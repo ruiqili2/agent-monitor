@@ -40,6 +40,16 @@ export type DecisionOutcome =
   | 'REJECTED'
   | 'VETOED';
 
+export type StanceValue = 'support' | 'conditional' | 'neutral' | 'oppose';
+
+export type ArgumentKind =
+  | 'opening'
+  | 'rebuttal'
+  | 'evidence'
+  | 'question'
+  | 'compromise'
+  | 'synthesis';
+
 export interface Personality {
   openness: number;
   conscientiousness: number;
@@ -54,10 +64,13 @@ export interface CouncilorConfig {
   name: string;
   emoji: string;
   model: string;
+  color: string;
   personality: Personality;
   expertise: string[];
   votingWeight: number;
   isActive: boolean;
+  isSpecialist?: boolean;
+  hasVetoPower?: boolean;
   avatarUrl?: string;
 }
 
@@ -67,11 +80,16 @@ export interface Councilor {
   name: string;
   emoji: string;
   model: string;
+  color?: string;
+  votingWeight?: number;
+  expertise?: string[];
+  isSpecialist?: boolean;
+  hasVetoPower?: boolean;
   sessionId?: string;
   isActive: boolean;
   isSpeaking: boolean;
   confidence: number;
-  stance: 'support' | 'oppose' | 'neutral';
+  stance: StanceValue;
 }
 
 export interface EvidenceItem {
@@ -80,8 +98,15 @@ export interface EvidenceItem {
   type: 'document' | 'data' | 'code' | 'image' | 'link';
   url?: string;
   content?: string;
+  metricBadge?: string;
   submittedBy?: string;
   timestamp: number;
+}
+
+export interface ArgumentTokenUsage {
+  input: number;
+  output: number;
+  costUsd: number;
 }
 
 export interface Argument {
@@ -89,14 +114,20 @@ export interface Argument {
   councilorId: string;
   phase: DeliberationPhase;
   content: string;
-  type: 'opening' | 'rebuttal' | 'evidence' | 'question' | 'compromise';
+  type: ArgumentKind;
+  /** Target councilor ID for cross-councilor rebuttals, questions, or synthesis */
+  targetCouncilorId?: string;
   references?: string[];
+  stance?: StanceValue;
+  confidence?: number;
+  tokens?: ArgumentTokenUsage;
   timestamp: number;
 }
 
 export interface Vote {
   id: string;
   councilorId: string;
+  councilorRole?: CouncilorRole;
   choice: VoteChoice;
   reasoning: string;
   conditions?: string[];
@@ -104,23 +135,112 @@ export interface Vote {
   weight: number;
 }
 
+export interface StanceSnapshot {
+  phase: DeliberationPhase;
+  stance: StanceValue;
+  confidence: number;
+  reason?: string;
+  timestamp: number;
+}
+
+export interface StanceShift {
+  councilorId: string;
+  councilorName: string;
+  role: CouncilorRole;
+  emoji: string;
+  fromPhase: DeliberationPhase;
+  toPhase: DeliberationPhase;
+  fromStance: StanceValue;
+  toStance: StanceValue;
+  confidenceDelta: number;
+  triggerArgumentId?: string;
+  summary: string;
+}
+
+export interface CouncilorRoundTokens {
+  councilorId: string;
+  councilorName: string;
+  role: CouncilorRole;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface RoundTokenUsage {
+  phase: DeliberationPhase;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  latencyMs: number;
+  turnCount: number;
+  byCouncilor: Record<string, CouncilorRoundTokens>;
+}
+
+export interface DeliberationTelemetry {
+  rounds: RoundTokenUsage[];
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalTokens: number;
+  totalCostUsd: number;
+  avgRoundLatencyMs: number;
+}
+
+export interface DissentRecord {
+  councilorId: string;
+  councilorName: string;
+  role: CouncilorRole;
+  emoji: string;
+  choice: VoteChoice;
+  weight: number;
+  isVeto: boolean;
+  coreObjection: string;
+  conditionsToFlip: string[];
+  supportingArgumentIds: string[];
+}
+
+export interface DissentSummary {
+  hasDissent: boolean;
+  hasHardVeto: boolean;
+  vetoedBy: CouncilorRole[];
+  dissentCount: number;
+  conditionalCount: number;
+  records: DissentRecord[];
+  headline: string;
+  mitigationConditions: string[];
+}
+
+export interface DeliberationOutcome {
+  decision: DecisionOutcome;
+  summary: string;
+  conditions?: string[];
+  nextSteps?: string[];
+  dissentSummary?: DissentSummary;
+  approvalPercentage?: number;
+  weightedScore?: number;
+}
+
 export interface Deliberation {
   id: string;
+  presetId?: string;
   topic: string;
   context?: string;
+  category?: 'architecture' | 'release' | 'routing' | 'security' | 'custom';
   phase: DeliberationPhase;
   status: 'active' | 'completed' | 'cancelled';
+  activeSpeakerId?: string;
   councilors: Councilor[];
   arguments: Argument[];
   votes: Vote[];
   evidence: EvidenceItem[];
+  stanceHistory?: Record<string, StanceSnapshot[]>;
+  stanceShifts?: StanceShift[];
+  telemetry?: DeliberationTelemetry;
+  consensusConfig?: ConsensusConfig;
   consensus: number;
-  outcome?: {
-    decision: DecisionOutcome;
-    summary: string;
-    conditions?: string[];
-    nextSteps?: string[];
-  };
+  outcome?: DeliberationOutcome;
   createdAt: number;
   updatedAt: number;
   closedAt?: number;
@@ -132,3 +252,15 @@ export interface ConsensusConfig {
   quorum: number;
   timeout: number;
 }
+
+export interface DeliberationPreset {
+  id: string;
+  shortLabel: string;
+  title: string;
+  category: 'architecture' | 'release' | 'routing' | 'security';
+  badge: string;
+  context: string;
+  activeCouncilorIds: string[];
+  expectedOutcome: DecisionOutcome;
+}
+
