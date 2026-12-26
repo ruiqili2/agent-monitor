@@ -268,12 +268,14 @@ export default function DashboardPage() {
     sendChat,
     sendGlobalChat,
     restartSession,
+    autoSimulating,
   } = useAgents(config.demoMode);
 
   // Seamlessly prioritize real connected sessions when `connected && agents.length > 0`,
   // while falling back out-of-the-box to the 6-agent Swarm Simulator when offline.
   const hasLiveGatewaySessions = connected && agents.length > 0;
-  const autoSimulatorEligible = !connected && !config.demoMode && agents.length === 0;
+  const autoSimulatorEligible =
+    !connected && !config.demoMode && (agents.length === 0 || Boolean(autoSimulating));
   const isSimulatorActive =
     simulatorOverride !== null
       ? simulatorOverride
@@ -1157,6 +1159,7 @@ export default function DashboardPage() {
                   onChatClick={(id) => setChatAgent(id)}
                   onRestart={(id) => void handleRestartSession(id)}
                   onUpdateAgent={handleUpdateAgent}
+                  onInspectAgent={(id) => setInspectAgentId(id)}
                 />
                 <ContextWindowRadar
                   agents={effectiveAgents}
@@ -1186,6 +1189,10 @@ export default function DashboardPage() {
       <Navbar
         connected={connected}
         demoMode={demoMode || isSimulatorActive}
+        autoSimulating={isSimulatorActive}
+        swarmHealthScore={guardrailEvaluation.swarmHealthScore}
+        activeSubagentsCount={effectiveAgents.filter((agent) => agent.isSubagent).length}
+        onOpenCommandPalette={() => setShowCommandPalette(true)}
         onSettingsClick={() => setShowSettings(true)}
       />
 
