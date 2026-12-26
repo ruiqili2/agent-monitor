@@ -149,7 +149,15 @@ export const BEHAVIOR_MAP: Record<AgentBehavior, BehaviorMapping> = {
 };
 
 /** Get the actual zone ID for a behavior, resolving '_own_desk' */
-export function resolveZone(behavior: AgentBehavior, deskZone: ZoneId): ZoneId {
+export function resolveZone(
+  behavior: AgentBehavior,
+  deskZone: ZoneId,
+  options?: { isSubagent?: boolean; isCoordinator?: boolean; overflowZone?: ZoneId },
+): ZoneId {
   const mapping = BEHAVIOR_MAP[behavior];
-  return mapping.zone === '_own_desk' ? deskZone : mapping.zone;
+  if (mapping.zone === '_own_desk') {
+    return options?.overflowZone ?? deskZone;
+  }
+  return mapping.zone;
 }
+

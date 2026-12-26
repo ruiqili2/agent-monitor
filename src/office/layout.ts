@@ -3,7 +3,7 @@
 // ============================================================================
 
 import type { FurnitureItem, Zone, ZoneId, TileType } from '@/lib/types';
-import { ZONES_TEMPLATE, buildZoneMap } from './zones';
+import { buildZoneMap } from './zones';
 
 // ---------------------------------------------------------------------------
 // Map Dimensions
@@ -40,6 +40,14 @@ export function getFloorColor(col: number, row: number): string {
   if (col >= 18 && col <= 22 && row >= 7 && row <= 10) {
     return (col + row) % 2 === 0 ? '#455A64' : '#37474F';
   }
+  // Collaborative swarm pod hub — cool cyan-slate tint
+  if (col >= 2 && col <= 8 && row >= 11 && row <= 16) {
+    return (col + row) % 2 === 0 ? '#C8DCE0' : '#BDD2D7';
+  }
+  // Library & research commons — warm parchment tint
+  if (col >= 9 && col <= 16 && row >= 14 && row <= 17) {
+    return (col + row) % 2 === 0 ? '#E2D6C5' : '#D6C8B4';
+  }
 
   return base;
 }
@@ -72,6 +80,19 @@ export function buildFurnitureLayout(agentCount: number): FurnitureItem[] {
   for (let i = 0; i < Math.min(agentCount, 6); i++) {
     items.push({ type: 'desk', ...deskPositions[i] });
     items.push({ type: 'chair', ...chairPositions[i] });
+  }
+
+  // --- Dynamic overflow Collaborative Pods & Library Research Table (>6 agents) ---
+  if (agentCount > 6) {
+    items.push({ type: 'carpet', col: 4, row: 13 });
+    items.push({ type: 'round_table', col: 4, row: 13 });
+  }
+  if (agentCount > 8) {
+    items.push({ type: 'long_table', col: 14, row: 15 });
+  }
+  if (agentCount > 10) {
+    items.push({ type: 'carpet', col: 7, row: 13 });
+    items.push({ type: 'round_table', col: 7, row: 13 });
   }
 
   // --- Boss office ---
