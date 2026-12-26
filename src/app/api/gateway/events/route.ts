@@ -19,20 +19,17 @@ import {
   readOpenClawConfig,
   type SessionLiveState,
 } from '@/lib/gateway-connection';
+import { classifyExecutionIntent } from '@/lib/execution-taxonomy';
 import {
   executionStateToBehavior,
   getToolSnapshot,
-  summarizeExecution,
 } from '@/lib/state-mapper';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET() {
-  if (!readOpenClawConfig()) {
-    return new Response('OpenClaw config not found', { status: 500 });
-  }
-
-  const gw = getGatewayConnection();
+  const hasOpenClawConfig = Boolean(readOpenClawConfig());
+  const gw = hasOpenClawConfig ? getGatewayConnection() : null;
 
   // Cleanup function — set in start(), called in cancel()
   let cleanup: (() => void) | null = null;
@@ -53,10 +50,22 @@ export async function GET() {
       /** Subscriber callback — fired for each individual session state change. */
       function onStateChange(sessionKey: string, state: SessionLiveState) {
         try {
-          const behavior = executionStateToBehavior(state, undefined);
+          const isSubagent = sessionKey.includes('subagent');
+          const { toolName, toolPhase } = getToolSnapshot(state.agentEventData);
+          const intent = classifyExecutionIntent({
+            toolName,
+            toolPhase,
+            agentStatus: state.agentStatus,
+            chatStatus: state.chatStatus,
+            agentEventData: state.agentEventData,
+            isSubagent,
+          });
+          const behavior =
+            intent.kind === 'idle' && intent.confidence === 'inferred'
+              ? executionStateToBehavior(state, undefined)
+              : intent.legacyBehavior;
           const agentName = state.agent?.identity?.name ?? state.agent?.name ?? null;
           const emoji = state.agent?.identity?.emoji ?? null;
-          const { toolName, toolPhase } = getToolSnapshot(state.agentEventData);
 
           send('state', JSON.stringify({
             sessionKey,
@@ -68,13 +77,10 @@ export async function GET() {
             emoji,
             toolName,
             toolPhase,
-            statusSummary: summarizeExecution({
-              behavior,
-              agentStatus: state.agentStatus,
-              chatStatus: state.chatStatus,
-              agentEventData: state.agentEventData,
-              isSubagent: sessionKey.includes('subagent'),
-            }),
+            statusSummary: intent.headline,
+            intentKind: intent.kind,
+            target: intent.target,
+            mcpServer: intent.mcpServer,
             lastRunId: state.lastRunId ?? null,
           }));
         } catch {
@@ -82,8 +88,10 @@ export async function GET() {
         }
       }
 
-      // Subscribe to gateway state changes
-      gw.subscribe(onStateChange);
+      // Subscribe to OpenClaw gateway state changes when configured
+      if (gw) {
+        gw.subscribe(onStateChange);
+      }
 
       // Heartbeat every 30s — SSE comment (lines starting with ':')
       const heartbeat = setInterval(() => {
@@ -92,16 +100,20 @@ export async function GET() {
         } catch {
           // Stream closed — clean up
           clearInterval(heartbeat);
-          gw.unsubscribe(onStateChange);
+          if (gw) gw.unsubscribe(onStateChange);
         }
       }, 30_000);
 
       // Send initial "open" event so the client knows the connection is live
-      send('open', JSON.stringify({ ts: Date.now(), ready: gw.isReady }));
+      send('open', JSON.stringify({
+        ts: Date.now(),
+        ready: gw ? gw.isReady : false,
+        openclawConfigured: hasOpenClawConfig,
+      }));
 
       // Register cleanup for cancel()
       cleanup = () => {
-        gw.unsubscribe(onStateChange);
+        if (gw) gw.unsubscribe(onStateChange);
         clearInterval(heartbeat);
       };
     },

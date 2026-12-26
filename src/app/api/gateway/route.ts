@@ -1,27 +1,37 @@
 // ============================================================================
-// /api/gateway — Proxy to OpenClaw Gateway
+// /api/gateway — Unified Multi-Runtime & OpenClaw Gateway Session Pipeline
 //
-// Returns real session data as JSON for the dashboard to poll.
-// Uses a persistent WebSocket connection (singleton) instead of opening a
-// new connection per request. Raw chatStatus and agentStatus are passed
-// through from gateway events alongside the derived behavior.
+// Aggregates live agent & subagent sessions across:
+//   a) OpenClaw Gateway (when ~/.openclaw/openclaw.json exists & responds)
+//   b) Local & Webhook runtime adapters (Claude Code, Copilot CLI, Codex, Webhook)
+//   c) Ingested OpenTelemetry W3C / OTLP spans (OtlpSpanRingBuffer)
+//
+// Enriches all sessions with granular execution taxonomy (`classifyGatewaySessionIntent`)
+// and links parent/child/root/depth hierarchies consistently.
 // ============================================================================
 
 import { NextResponse } from 'next/server';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { ensureAutoworkTicker } from '@/lib/autowork';
+import type { GatewaySessionInfo } from '@/lib/gateway-client';
+import { readOpenClawConfig } from '@/lib/gateway-connection';
 import {
-  getGatewayConnection,
-  readOpenClawConfig,
-  type SessionsListResult,
-} from '@/lib/gateway-connection';
+  classifyGatewaySessionIntent,
+  type ExecutionIntentInput,
+} from '@/lib/execution-taxonomy';
 import {
-  executionStateToBehavior,
-  getToolSnapshot,
-  isActiveBehavior,
-  summarizeExecution,
-} from '@/lib/state-mapper';
+  getGlobalOtlpRingBuffer,
+  otlpSummaryToAgentView,
+  type NormalizedOtlpSessionSummary,
+} from '@/lib/otel-exporter';
+import {
+  discoverAllRuntimes,
+  type RuntimeSessionRecord,
+} from '@/lib/runtime-adapters';
+import { isActiveBehavior } from '@/lib/state-mapper';
+import type { AgentBehavior } from '@/lib/types';
+import { resolveModelPricing } from '@/lib/usage-economics';
 
 /** Read bot name from IDENTITY.md **Name:** field */
 function readBotName(): string | null {
@@ -52,166 +62,333 @@ function inferParentSessionKey(key: string): string | null {
   return parts.slice(0, idx).join(':');
 }
 
-export async function GET() {
-  const config = readOpenClawConfig();
-  if (!config) {
-    return NextResponse.json(
-      { error: 'OpenClaw config not found', sessions: [] },
-      { status: 500 },
-    );
+function otlpSummaryToGatewaySession(
+  summary: NormalizedOtlpSessionSummary,
+): GatewaySessionInfo {
+  const { gatewaySession } = otlpSummaryToAgentView(summary);
+  const hasChildren = (summary.childSessionIds?.length ?? 0) > 0;
+  const agentStatus =
+    summary.status === 'error'
+      ? 'error'
+      : summary.currentToolName && summary.status === 'in_progress'
+        ? 'tool'
+        : summary.status === 'in_progress' && !hasChildren
+          ? 'assistant'
+          : null;
+  const chatStatus =
+    summary.status === 'error'
+      ? 'error'
+      : summary.status === 'in_progress'
+        ? hasChildren
+          ? null
+          : 'delta'
+        : 'final';
+
+  return {
+    ...gatewaySession,
+    chatStatus,
+    agentStatus,
+    agentEventData: summary.currentToolName
+      ? {
+          name: summary.currentToolName,
+          phase: summary.status === 'in_progress' ? 'running' : summary.status,
+        }
+      : null,
+    currentToolPhase:
+      summary.currentToolName && summary.status === 'in_progress'
+        ? 'running'
+        : null,
+    parentSessionKey: summary.parentSessionId,
+  };
+}
+
+/**
+ * Link parent/child/root/depth across OpenClaw, multi-runtime adapters, and OTLP
+ * sessions so `parentSessionId`, `parentSessionKey`, `rootSessionId`,
+ * `childSessionIds`, and `depth` are always complete and cycle-safe.
+ */
+function linkUnifiedSessionHierarchy(
+  sessions: GatewaySessionInfo[],
+): GatewaySessionInfo[] {
+  const byId = new Map<string, GatewaySessionInfo>();
+  const byKey = new Map<string, GatewaySessionInfo>();
+
+  for (const sess of sessions) {
+    sess.childSessionIds = [];
+    byId.set(sess.id, sess);
+    byKey.set(sess.key, sess);
+    const canonical = canonicalSessionLookupKey(sess.key);
+    if (!byKey.has(canonical)) {
+      byKey.set(canonical, sess);
+    }
   }
 
-  try {
-    ensureAutoworkTicker();
-    const gw = getGatewayConnection();
+  for (const sess of sessions) {
+    const inferredKey = inferParentSessionKey(sess.key);
+    const parentRef = sess.parentSessionId ?? sess.parentSessionKey ?? inferredKey;
 
-    // Fetch session metadata via RPC (uses persistent connection if ready,
-    // falls back to ephemeral WebSocket otherwise).
-    const result = await gw.request<SessionsListResult>('sessions.list', {});
-    const now = Date.now();
-
-    // Get live execution states from event subscriptions
-    const liveStates = gw.getSessionStates();
-
-    // Get known agents for display names / emoji
-    const knownAgents = gw.getAgents();
-
-    const sessions = (result.sessions ?? []).map((s) => {
-      const isSubagent = s.key.includes('subagent');
-
-      // Derive behavior from real-time event state (if available)
-      // combined with session metadata (abortedLastRun as fallback).
-      const liveState = liveStates.get(s.key);
-      const behavior = executionStateToBehavior(liveState, s.abortedLastRun);
-      const isActive = isActiveBehavior(behavior);
-      const { toolName, toolPhase } = getToolSnapshot(liveState?.agentEventData);
-
-      // Resolve agent info from agents map, fall back to session key parsing
-      const keyParts = s.key.split(':');
-      const agentId = (keyParts[0] === 'agent' && keyParts[1]) ? keyParts[1] : 'main';
-      const agentInfo = liveState?.agent ?? knownAgents.get(agentId);
-
-      let agentName: string;
-      if (agentInfo?.identity?.name ?? agentInfo?.name) {
-        agentName = (agentInfo.identity?.name ?? agentInfo.name)!;
-      } else if (isSubagent) {
-        const subId = keyParts[keyParts.length - 1] ?? '';
-        agentName = `Sub-${subId.slice(0, 6)}`;
-      } else {
-        agentName = readBotName() ?? agentId.charAt(0).toUpperCase() + agentId.slice(1);
-      }
-
-      const usageKnown = typeof s.inputTokens === 'number' || typeof s.outputTokens === 'number' || typeof s.totalTokens === 'number';
-
-      return {
-        id: s.sessionId ?? s.key,
-        key: s.key,
-        name: agentName,
-        emoji: agentInfo?.identity?.emoji,
-        modelProvider: s.modelProvider ?? null,
-        model: s.model ?? 'unknown',
-        inputTokens: s.inputTokens ?? 0,
-        outputTokens: s.outputTokens ?? 0,
-        totalTokens: s.totalTokens ?? 0,
-        usageKnown,
-        contextTokens: s.contextTokens ?? 0,
-        channel: s.lastChannel ?? s.channel ?? 'default',
-        kind: s.kind ?? 'unknown',
-        label: s.label ?? null,
-        displayName: s.displayName ?? null,
-        derivedTitle: s.derivedTitle ?? null,
-        lastMessagePreview: s.lastMessagePreview ?? null,
-        // Raw statuses from gateway events (recorded as-is)
-        chatStatus: liveState?.chatStatus ?? null,
-        agentStatus: liveState?.agentStatus ?? null,
-        agentEventData: liveState?.agentEventData ?? null,
-        currentToolName: toolName,
-        currentToolPhase: toolPhase,
-        statusSummary: summarizeExecution({
-          behavior,
-          agentStatus: liveState?.agentStatus ?? null,
-          chatStatus: liveState?.chatStatus ?? null,
-          agentEventData: liveState?.agentEventData ?? null,
-          isSubagent,
-        }),
-        parentSessionId: null as string | null,
-        parentSessionKey: null as string | null,
-        rootSessionId: null as string | null,
-        childSessionIds: [] as string[],
-        depth: s.key.split(':').filter((part) => part === 'subagent').length,
-        sendPolicy: s.sendPolicy ?? null,
-        thinkingLevel: s.thinkingLevel ?? null,
-        verboseLevel: s.verboseLevel ?? null,
-        reasoningLevel: s.reasoningLevel ?? null,
-        elevatedLevel: s.elevatedLevel ?? null,
-        avatarUrl: agentInfo?.identity?.avatarUrl ?? null,
-        identityTheme: agentInfo?.identity?.theme ?? null,
-        lastRunId: liveState?.lastRunId ?? null,
-        // Derived behavior for backward compat with office view
-        behavior,
-        isActive,
-        isSubagent,
-        lastActivity: s.updatedAt,
-        updatedAt: s.updatedAt,
-        aborted: s.abortedLastRun ?? false,
-      };
-    });
-
-    // Deduplicate: if multiple sessions share the same agent prefix
-    // (e.g. agent:main:main and agent:main), keep the one with more tokens
-    const sessionMap = new Map<string, typeof sessions[0]>();
-    for (const sess of sessions) {
-      // Group key: for "agent:main:main" -> "agent:main", for subagents keep full key
-      const groupKey = sess.isSubagent ? sess.key : canonicalSessionLookupKey(sess.key);
-      const existing = sessionMap.get(groupKey);
-      if (!existing || sess.totalTokens > existing.totalTokens || (sess.totalTokens === existing.totalTokens && (sess.lastActivity ?? 0) > (existing.lastActivity ?? 0))) {
-        sessionMap.set(groupKey, sess);
-      }
-    }
-    const dedupedSessions = Array.from(sessionMap.values());
-
-    const byKey = new Map<string, typeof dedupedSessions[0]>();
-    const byId = new Map<string, typeof dedupedSessions[0]>();
-    for (const sess of dedupedSessions) {
-      byKey.set(sess.key, sess);
-      byKey.set(canonicalSessionLookupKey(sess.key), sess);
-      byId.set(sess.id, sess);
+    if (!parentRef) {
+      sess.parentSessionId = null;
+      sess.parentSessionKey = null;
+      continue;
     }
 
-    for (const sess of dedupedSessions) {
-      const parentKey = inferParentSessionKey(sess.key);
-      const parent = parentKey
-        ? byKey.get(parentKey) ?? byKey.get(canonicalSessionLookupKey(parentKey))
-        : null;
-      if (parent) {
-        sess.parentSessionId = parent.id;
-        sess.parentSessionKey = parent.key;
+    const parent =
+      byId.get(parentRef) ??
+      byKey.get(parentRef) ??
+      byKey.get(canonicalSessionLookupKey(parentRef)) ??
+      null;
+
+    if (parent && parent.id !== sess.id) {
+      sess.parentSessionId = parent.id;
+      sess.parentSessionKey = parent.key;
+      sess.isSubagent = true;
+      if (!parent.childSessionIds!.includes(sess.id)) {
         parent.childSessionIds = [...(parent.childSessionIds ?? []), sess.id];
       }
+    } else {
+      // Orphan subagent whose parent session is outside the current scan window
+      sess.isSubagent = true;
+      sess.parentSessionId = sess.parentSessionId ?? null;
+      sess.parentSessionKey =
+        sess.parentSessionKey ?? (inferredKey || (parentRef.includes(':') ? parentRef : null));
     }
-
-    for (const sess of dedupedSessions) {
-      let root = sess;
-      let hops = 0;
-      while (root.parentSessionId && hops < 8) {
-        const parent = byId.get(root.parentSessionId);
-        if (!parent) break;
-        root = parent;
-        hops++;
-      }
-      sess.rootSessionId = root.id;
-    }
-
-    return NextResponse.json({
-      ok: true,
-      timestamp: now,
-      count: dedupedSessions.length,
-      sessions: dedupedSessions,
-    });
-  } catch (err) {
-    return NextResponse.json(
-      { error: String(err), sessions: [] },
-      { status: 502 },
-    );
   }
+
+  for (const sess of sessions) {
+    let cursor: GatewaySessionInfo = sess;
+    let hops = 0;
+    const visited = new Set<string>([sess.id]);
+
+    while (cursor.parentSessionId && hops < 8) {
+      const parent = byId.get(cursor.parentSessionId) ?? byKey.get(cursor.parentSessionId);
+      if (!parent) {
+        hops += 1;
+        break;
+      }
+      if (visited.has(parent.id)) break;
+      visited.add(parent.id);
+      cursor = parent;
+      hops += 1;
+    }
+
+    const keySubagentDepth = sess.key.split(':').filter((part) => part === 'subagent').length;
+    if (sess.isSubagent) {
+      sess.depth = Math.max(1, hops, keySubagentDepth, sess.depth ?? 0);
+      sess.rootSessionId =
+        hops > 0 && cursor.id !== sess.id
+          ? cursor.id
+          : sess.rootSessionId && sess.rootSessionId !== sess.id
+            ? sess.rootSessionId
+            : sess.parentSessionId ?? sess.id;
+    } else {
+      sess.depth = 0;
+      sess.rootSessionId = sess.id;
+    }
+  }
+
+  return sessions;
+}
+
+function computeNormalizedContextFillRatio(sess: GatewaySessionInfo): number | null {
+  if (sess.totalTokens <= 0 && sess.contextTokens <= 0) return null;
+  const pricing = resolveModelPricing(sess.model, sess.modelProvider ?? undefined);
+
+  // OpenClaw reports configured context window capacity (>= 32k) in `contextTokens`,
+  // whereas local/OTLP adapters report used context tokens in `contextTokens`.
+  const isWindowCapacity =
+    sess.contextTokens >= 32_000 && sess.contextTokens > sess.totalTokens;
+  const maxWindowTokens = isWindowCapacity
+    ? sess.contextTokens
+    : Math.max(pricing.defaultMaxContextTokens, sess.contextTokens);
+  const usedContextTokens = isWindowCapacity
+    ? sess.totalTokens
+    : sess.contextTokens > 0
+      ? sess.contextTokens
+      : Math.min(maxWindowTokens, sess.totalTokens);
+
+  if (maxWindowTokens <= 0 || usedContextTokens <= 0) return null;
+  return Math.min(1, usedContextTokens / maxWindowTokens);
+}
+
+function buildIntentOverrides(
+  sess: GatewaySessionInfo,
+  allSessions: readonly GatewaySessionInfo[],
+): Partial<ExecutionIntentInput> {
+  const overrides: Partial<ExecutionIntentInput> = {
+    contextFillRatio: computeNormalizedContextFillRatio(sess),
+  };
+
+  const childIds = sess.childSessionIds ?? [];
+  if (childIds.length > 0 && !sess.currentToolName && sess.behavior === 'meeting') {
+    const childSet = new Set(childIds);
+    const hasActiveChild = allSessions.some((s) => childSet.has(s.id) && s.isActive);
+    if (hasActiveChild) {
+      overrides.chatStatus = null;
+      overrides.agentStatus = null;
+      return overrides;
+    }
+  }
+
+  if (!sess.agentStatus && !sess.chatStatus && !sess.currentToolName) {
+    switch (sess.behavior) {
+      case 'panicking':
+        overrides.agentStatus = 'error';
+        break;
+      case 'thinking':
+        overrides.agentStatus = 'thinking';
+        break;
+      case 'reporting':
+        overrides.chatStatus = 'final';
+        break;
+      case 'receiving_task':
+        overrides.agentStatus = 'lifecycle';
+        overrides.toolPhase = 'spawn';
+        break;
+      case 'reviving':
+        overrides.agentStatus = 'retrying';
+        break;
+      case 'overloaded':
+        overrides.contextFillRatio = Math.max(overrides.contextFillRatio ?? 0, 0.95);
+        break;
+      default:
+        break;
+    }
+  }
+
+  return overrides;
+}
+
+function enrichSessionsWithTaxonomy(
+  sessions: GatewaySessionInfo[],
+): GatewaySessionInfo[] {
+  // Enrich deepest subagents first so coordinator `activeSubagentCount` reflects
+  // up-to-date child `isActive` states on the second pass.
+  const orderedByDepthDesc = [...sessions].sort(
+    (a, b) => (b.depth ?? 0) - (a.depth ?? 0),
+  );
+
+  for (const sess of orderedByDepthDesc) {
+    const priorBehavior = sess.behavior as AgentBehavior;
+    const wasExplicitlyActive = Boolean(sess.isActive);
+    const overrides = buildIntentOverrides(sess, sessions);
+    const intent = classifyGatewaySessionIntent(sess, sessions, overrides);
+
+    if (intent.kind === 'idle' && intent.confidence === 'inferred' && wasExplicitlyActive) {
+      // Preserve explicit active behavior (e.g. an in-progress span with no tool name)
+      sess.behavior = priorBehavior || 'working';
+      sess.statusSummary = sess.statusSummary || intent.headline;
+      sess.isActive = isActiveBehavior(sess.behavior as AgentBehavior);
+    } else {
+      sess.behavior = intent.legacyBehavior;
+      sess.statusSummary = intent.headline;
+      sess.isActive = isActiveBehavior(intent.legacyBehavior);
+    }
+  }
+
+  return sessions;
+}
+
+export async function GET() {
+  const now = Date.now();
+  const openClawConfig = readOpenClawConfig();
+
+  if (openClawConfig) {
+    try {
+      ensureAutoworkTicker();
+    } catch {
+      // Non-fatal if autowork ticker cannot initialize
+    }
+  }
+
+  let runtimeSessions: GatewaySessionInfo[] = [];
+  let openclawOnline = false;
+  let anyRuntimeOnline = false;
+
+  try {
+    const discovery = await discoverAllRuntimes({
+      includeSessions: true,
+      now,
+    });
+    runtimeSessions = [...(discovery.sessions ?? [])];
+
+    const openclawSource = discovery.sources.find((s) => s.id === 'openclaw');
+    openclawOnline = Boolean(
+      openclawSource &&
+        openclawSource.enabled &&
+        openclawSource.available &&
+        !openclawSource.error,
+    );
+    anyRuntimeOnline =
+      openclawOnline || discovery.sources.some((s) => s.status === 'online');
+
+    const botName = openclawOnline ? readBotName() : null;
+    if (botName) {
+      for (const sess of runtimeSessions) {
+        const runtimeRecord = sess as Partial<RuntimeSessionRecord>;
+        if (
+          runtimeRecord.runtimeSource === 'openclaw' &&
+          !sess.isSubagent &&
+          sess.name === 'Main'
+        ) {
+          sess.name = botName;
+        }
+      }
+    }
+  } catch {
+    runtimeSessions = [];
+    openclawOnline = false;
+    anyRuntimeOnline = false;
+  }
+
+  // Collect ingested OpenTelemetry W3C / OTLP spans from the global ring buffer
+  let otlpSessions: GatewaySessionInfo[] = [];
+  try {
+    const otlpSummaries = getGlobalOtlpRingBuffer().getSessions({ now });
+    otlpSessions = otlpSummaries.map(otlpSummaryToGatewaySession);
+  } catch {
+    otlpSessions = [];
+  }
+
+  // Merge and deduplicate across OpenClaw + Runtime Adapters + OTLP Ring Buffer
+  const seenIds = new Set<string>();
+  const seenKeys = new Set<string>();
+  const mergedSessions: GatewaySessionInfo[] = [];
+
+  for (const candidate of [...runtimeSessions, ...otlpSessions]) {
+    const clone: GatewaySessionInfo = {
+      ...candidate,
+      childSessionIds: [...(candidate.childSessionIds ?? [])],
+    };
+    if (seenIds.has(clone.id) || seenKeys.has(clone.key)) {
+      continue;
+    }
+    seenIds.add(clone.id);
+    seenKeys.add(clone.key);
+    mergedSessions.push(clone);
+  }
+
+  if (!anyRuntimeOnline && mergedSessions.length === 0) {
+    return NextResponse.json({
+      ok: false,
+      sessions: [],
+      count: 0,
+      timestamp: now,
+    });
+  }
+
+  const linkedSessions = linkUnifiedSessionHierarchy(mergedSessions);
+  const enrichedSessions = enrichSessionsWithTaxonomy(linkedSessions);
+
+  enrichedSessions.sort((a, b) => {
+    if (a.isActive !== b.isActive) return Number(b.isActive) - Number(a.isActive);
+    return (b.lastActivity ?? 0) - (a.lastActivity ?? 0);
+  });
+
+  return NextResponse.json({
+    ok: true,
+    timestamp: now,
+    count: enrichedSessions.length,
+    sessions: enrichedSessions,
+  });
 }
