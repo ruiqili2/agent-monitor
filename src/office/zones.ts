@@ -18,8 +18,8 @@ export const ZONES_TEMPLATE: Record<ZoneId, Omit<Zone, 'id'>> = {
   boss_office: { label: 'Boss Office', emoji: '👔', center: { col: 14, row: 3 }, minCol: 12, maxCol: 16, minRow: 1, maxRow: 4 },
   break_room: { label: 'Break Room', emoji: '☕', center: { col: 20, row: 3 }, minCol: 18, maxCol: 22, minRow: 1, maxRow: 5 },
   meeting_room: { label: 'Meeting Room', emoji: '🤝', center: { col: 14, row: 7 }, minCol: 12, maxCol: 16, minRow: 6, maxRow: 9 },
-  whiteboard: { label: 'Whiteboard', emoji: '📝', center: { col: 10, row: 12 }, minCol: 9, maxCol: 11, minRow: 11, maxRow: 13 },
-  library: { label: 'Library', emoji: '📚', center: { col: 10, row: 15 }, minCol: 9, maxCol: 12, minRow: 14, maxRow: 17 },
+  whiteboard: { label: 'Whiteboard', emoji: '📝', center: { col: 10, row: 12 }, minCol: 9, maxCol: 12, minRow: 11, maxRow: 13 },
+  library: { label: 'Library', emoji: '📚', center: { col: 11, row: 15 }, minCol: 9, maxCol: 16, minRow: 14, maxRow: 17 },
   lounge: { label: 'Lounge', emoji: '🛋️', center: { col: 20, row: 14 }, minCol: 18, maxCol: 22, minRow: 12, maxRow: 16 },
   server_room: { label: 'Server Room', emoji: '🖧', center: { col: 20, row: 9 }, minCol: 18, maxCol: 22, minRow: 7, maxRow: 10 },
   entrance: { label: 'Entrance', emoji: '🚪', center: { col: 2, row: 18 }, minCol: 1, maxCol: 4, minRow: 17, maxRow: 19 },
@@ -61,3 +61,22 @@ export function getRandomPointInZone(zone: Zone): { col: number; row: number } {
   const row = zone.minRow + Math.floor(Math.random() * (zone.maxRow - zone.minRow + 1));
   return { col, row };
 }
+
+// ---------------------------------------------------------------------------
+// Get a deterministic walkable slot within a zone for multi-agent swarms
+// ---------------------------------------------------------------------------
+
+export function getDeterministicPointInZone(
+  zone: Zone,
+  slotIndex: number,
+): { col: number; row: number } {
+  const width = Math.max(1, zone.maxCol - zone.minCol + 1);
+  const height = Math.max(1, zone.maxRow - zone.minRow + 1);
+  const total = width * height;
+  const normalized = ((slotIndex % total) + total) % total;
+  return {
+    col: zone.minCol + (normalized % width),
+    row: zone.minRow + Math.floor(normalized / width),
+  };
+}
+

@@ -3,6 +3,7 @@
 // ============================================================================
 
 import type { Particle, Bubble } from '@/lib/types';
+import type { DelegationBeam } from '@/office/choreography';
 
 // ---------------------------------------------------------------------------
 // Particle rendering
@@ -269,3 +270,110 @@ export function tickParticles(particles: Particle[]): Particle[] {
     .map(p => ({ ...p, age: p.age + 1 }))
     .filter(p => p.age < p.maxAge);
 }
+
+// ---------------------------------------------------------------------------
+// Coordinator ↔ Subagent Curved Signal Arcs & Traveling Energy Packets
+// ---------------------------------------------------------------------------
+
+function quadBezierPoint(
+  p0x: number,
+  p0y: number,
+  cx: number,
+  cy: number,
+  p1x: number,
+  p1y: number,
+  t: number,
+): { x: number; y: number } {
+  const inv = 1 - t;
+  return {
+    x: inv * inv * p0x + 2 * inv * t * cx + t * t * p1x,
+    y: inv * inv * p0y + 2 * inv * t * cy + t * t * p1y,
+  };
+}
+
+export function drawDelegationBeam(
+  ctx: CanvasRenderingContext2D,
+  beam: DelegationBeam,
+  tick: number,
+): void {
+  const sx = beam.from.x;
+  const sy = beam.from.y - 22;
+  const tx = beam.to.x;
+  const ty = beam.to.y - 20;
+
+  const dist = Math.hypot(tx - sx, ty - sy);
+  if (dist < 4) return;
+
+  const arcLift = Math.min(92, Math.max(32, dist * 0.28));
+  const cx = (sx + tx) / 2;
+  const cy = Math.min(sy, ty) - arcLift;
+
+  ctx.save();
+
+  // 1. Soft isometric neon glow arc
+  ctx.globalAlpha = 0.22 * beam.intensity;
+  ctx.strokeStyle = beam.primaryColor;
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(sx, sy);
+  ctx.quadraticCurveTo(cx, cy, tx, ty);
+  ctx.stroke();
+
+  // 2. Crisp pixel-dashed carrier signal arc
+  ctx.globalAlpha = 0.78 * beam.intensity;
+  ctx.strokeStyle = beam.primaryColor;
+  ctx.lineWidth = 1.5;
+  if (typeof ctx.setLineDash === 'function') {
+    ctx.setLineDash([4, 4]);
+    ctx.lineDashOffset = -(tick * 1.6);
+  }
+  ctx.beginPath();
+  ctx.moveTo(sx, sy);
+  ctx.quadraticCurveTo(cx, cy, tx, ty);
+  ctx.stroke();
+  if (typeof ctx.setLineDash === 'function') {
+    ctx.setLineDash([]);
+  }
+
+  // 3. Traveling pixel-art energy packets along the curved arc
+  const packetCount = 3;
+  const speed = beam.direction === 'inbound' ? 0.024 : 0.019;
+
+  for (let i = 0; i < packetCount; i++) {
+    const t = ((tick * speed) + i / packetCount) % 1;
+    const pt = quadBezierPoint(sx, sy, cx, cy, tx, ty, t);
+    const trailT = Math.max(0, t - 0.045);
+    const trail = quadBezierPoint(sx, sy, cx, cy, tx, ty, trailT);
+
+    // Trailing spark pixel
+    ctx.globalAlpha = 0.6;
+    ctx.fillStyle = beam.secondaryColor;
+    ctx.fillRect(Math.round(trail.x - 1.5), Math.round(trail.y - 1.5), 3, 3);
+
+    // Stepped pixel packet diamond + bright core
+    const pxX = Math.round(pt.x);
+    const pxY = Math.round(pt.y);
+    ctx.globalAlpha = 0.95;
+    ctx.fillStyle = beam.secondaryColor;
+    ctx.fillRect(pxX - 3, pxY - 1, 6, 2);
+    ctx.fillRect(pxX - 1, pxY - 3, 2, 6);
+
+    ctx.fillStyle = beam.primaryColor;
+    ctx.fillRect(pxX - 2, pxY - 2, 4, 4);
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(pxX - 1, pxY - 1, 2, 2);
+  }
+
+  // 4. Target reception pulse ring
+  const pulseRadius = 3 + ((tick % 24) / 24) * 5;
+  ctx.globalAlpha = Math.max(0.15, 0.7 - ((tick % 24) / 24) * 0.55);
+  ctx.strokeStyle = beam.direction === 'inbound' ? beam.secondaryColor : beam.primaryColor;
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.arc(tx, ty, pulseRadius, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.restore();
+}
+

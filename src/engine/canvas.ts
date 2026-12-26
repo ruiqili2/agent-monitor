@@ -2,13 +2,27 @@
 // Canvas Rendering Engine - Optimized with Dirty Rectangles & Layer Caching
 // ============================================================================
 
-import type { OfficeState, AgentConfig, OwnerConfig, AgentAvatar, OwnerAvatar } from '@/lib/types';
-import { drawIsometricTile, gridToScreen, TILE_W, TILE_H } from './isometric';
+import type {
+  OfficeState,
+  AgentConfig,
+  AgentDashboardState,
+  OwnerConfig,
+  AgentAvatar,
+  OwnerAvatar,
+} from '@/lib/types';
+import { drawIsometricTile, gridToScreen } from './isometric';
 import { MAP_COLS, MAP_ROWS, getFloorColor, createWalkGrid, buildFurnitureLayout, buildZones } from '@/office/layout';
+import {
+  buildOfficeChoreography,
+  type ChoreographedAgent,
+  type DelegationBeam,
+  type OfficeChoreographyPlan,
+  type OfficeFilterMode,
+} from '@/office/choreography';
 import { drawWalls, drawDividerWall, drawZoneLabel, drawBackground, drawNightOverlay } from '@/sprites/decorations';
 import { drawFurniture } from '@/sprites/furniture';
-import { drawAgent, drawOwner, drawNameTag } from '@/sprites/characters';
-import { drawBubble, drawParticle } from '@/sprites/effects';
+import { drawAgent, drawOwner, drawNameTag, drawAgentHudTag } from '@/sprites/characters';
+import { drawBubble, drawParticle, drawDelegationBeam } from '@/sprites/effects';
 
 // ============================================================================
 // Dirty Rectangle Tracking
@@ -35,6 +49,12 @@ interface RenderConfig {
   owner: OwnerConfig;
   connected: boolean;
   demoMode: boolean;
+  agentStates?: Record<string, AgentDashboardState>;
+  filterMode?: OfficeFilterMode;
+  selectedAgentId?: string | null;
+  hoveredAgentId?: string | null;
+  showBeams?: boolean;
+  showHudLabels?: boolean;
 }
 
 // ============================================================================
@@ -47,10 +67,12 @@ class RenderCache {
   private frameCount = 0;
   private width = 0;
   private height = 0;
+  private lastAgentCount = -1;
+  private lastPhaseBucket = -1;
 
   constructor() {
-    this.initLayer('background', 0);      // Static - never needs redraw
-    this.initLayer('floor', 1);           // Semi-static - only on resize
+    this.initLayer('background', 0);      // Static - redraws on phase bucket change
+    this.initLayer('floor', 1);           // Semi-static - redraws on resize / agent count change
     this.initLayer('furniture', 2);       // Low priority - frame skip every 3rd frame
     this.initLayer('characters', 0);      // High priority - every frame
     this.initLayer('effects', 0);         // High priority - every frame
@@ -70,15 +92,37 @@ class RenderCache {
   resize(width: number, height: number): void {
     this.width = width;
     this.height = height;
-    
-    for (const [name, layer] of this.layers) {
+
+    for (const [, layer] of this.layers) {
       if (typeof document !== 'undefined') {
-        layer.canvas = document.createElement('canvas');
-        layer.canvas.width = width;
-        layer.canvas.height = height;
-        layer.ctx = layer.canvas.getContext('2d');
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          layer.canvas = canvas;
+          layer.ctx = canvas.getContext('2d');
+        } catch {
+          layer.canvas = null;
+          layer.ctx = null;
+        }
       }
       layer.dirty = true;
+    }
+  }
+
+  syncEnvironment(agentCount: number, dayNightPhase: number): void {
+    const phaseBucket = dayNightPhase < 0.3 ? 0 : dayNightPhase < 0.6 ? 1 : 2;
+    if (phaseBucket !== this.lastPhaseBucket) {
+      this.lastPhaseBucket = phaseBucket;
+      const bg = this.layers.get('background');
+      if (bg) bg.dirty = true;
+    }
+    if (agentCount !== this.lastAgentCount) {
+      this.lastAgentCount = agentCount;
+      const floor = this.layers.get('floor');
+      const furn = this.layers.get('furniture');
+      if (floor) floor.dirty = true;
+      if (furn) furn.dirty = true;
     }
   }
 
@@ -130,6 +174,10 @@ class RenderCache {
 
   getWidth(): number {
     return this.width;
+  }
+
+  getHeight(): number {
+    return this.height;
   }
 }
 
@@ -198,33 +246,51 @@ function renderCharacterLayer(
   ctx: CanvasRenderingContext2D,
   state: OfficeState,
   config: RenderConfig,
+  choreographedAgents: ChoreographedAgent[],
 ): DirtyRect[] {
   const dirtyRects: DirtyRect[] = [];
   const drawables: Drawable[] = [];
 
-  // Add agents
-  for (const runtime of state.agents) {
-    const agentCfg = config.agents.find(a => a.id === runtime.id);
-    if (!agentCfg) continue;
+  // Add visible choreographed agents (Coordinators, Subagents, Standalone)
+  for (const ca of choreographedAgents) {
+    if (!ca.visible) continue;
 
-    const sp = gridToScreen(runtime.pos);
-    const bounds = { x: sp.x - 32, y: sp.y - 64, width: 64, height: 80 };
+    const sp = ca.screenPos;
+    const bounds = { x: sp.x - 32, y: sp.y - 68, width: 64, height: 86 };
 
     drawables.push({
-      depth: runtime.pos.row + runtime.pos.col,
+      depth: ca.pos.row + ca.pos.col + sp.y * 0.0001,
       priority: 'high',
       bounds,
       draw: () => {
         drawAgent(
-          ctx, sp.x, sp.y,
-          runtime.anim,
-          runtime.direction,
+          ctx,
+          sp.x,
+          sp.y,
+          ca.runtime.anim,
+          ca.runtime.direction,
           state.tick,
-          agentCfg.avatar as AgentAvatar,
-          agentCfg.color,
-          agentCfg.emoji,
+          ca.agent.avatar as AgentAvatar,
+          ca.agent.color,
+          ca.agent.emoji,
+          {
+            scale: ca.scale,
+            isCoordinator: ca.hierarchy.isCoordinator,
+            isSubagent: ca.hierarchy.isSubagent,
+            parentColor: ca.hierarchy.parentColor,
+            activeSubagentCount: ca.hierarchy.activeSubagentCount,
+            totalSubagentCount: ca.hierarchy.totalSubagentCount,
+            isSelected: ca.isSelected,
+            isHovered: ca.isHovered,
+            dimmed: ca.dimmed,
+          },
         );
-        drawNameTag(ctx, sp.x, sp.y + 2, agentCfg.name, agentCfg.color);
+        drawNameTag(ctx, sp.x, sp.y + 2, ca.agent.name, ca.agent.color, {
+          isCoordinator: ca.hierarchy.isCoordinator,
+          isSubagent: ca.hierarchy.isSubagent,
+          parentColor: ca.hierarchy.parentColor,
+          dimmed: ca.dimmed,
+        });
       },
     });
   }
@@ -265,23 +331,66 @@ function renderCharacterLayer(
   return dirtyRects;
 }
 
+function renderBeamsLayer(
+  ctx: CanvasRenderingContext2D,
+  beams: DelegationBeam[],
+  tick: number,
+): void {
+  for (const beam of beams) {
+    drawDelegationBeam(ctx, beam, tick);
+  }
+}
+
+function renderHudPillsLayer(
+  ctx: CanvasRenderingContext2D,
+  choreographedAgents: ChoreographedAgent[],
+  showHudLabels: boolean,
+): void {
+  for (const ca of choreographedAgents) {
+    if (!ca.visible) continue;
+    if (!showHudLabels && !ca.isHovered && !ca.isSelected) continue;
+
+    drawAgentHudTag(
+      ctx,
+      ca.screenPos.x,
+      ca.screenPos.y,
+      ca.agent.name,
+      ca.agent.color,
+      ca.hudPill,
+      {
+        isCoordinator: ca.hierarchy.isCoordinator,
+        isSubagent: ca.hierarchy.isSubagent,
+        parentColor: ca.hierarchy.parentColor,
+        scale: ca.scale,
+        isSelected: ca.isSelected,
+      },
+    );
+  }
+}
+
 function renderZoneLabels(
   ctx: CanvasRenderingContext2D,
   agentCount: number,
   config: RenderConfig,
+  plan: OfficeChoreographyPlan,
 ): void {
   const zones = buildZones(agentCount);
-  
+
   for (const zone of Object.values(zones)) {
     if (zone.id.startsWith('desk_')) {
-      const idx = parseInt(zone.id.replace('desk_', ''), 10);
-      const agentCfg = config.agents[idx];
-      if (agentCfg) {
-        drawZoneLabel(ctx, `${agentCfg.name}'s Desk`, agentCfg.emoji, zone.center.col, zone.center.row, 0.5);
+      const assignedAgent = config.agents.find(
+        (a) => plan.workstations[a.id]?.stationId === zone.id,
+      );
+      if (assignedAgent) {
+        drawZoneLabel(ctx, `${assignedAgent.name}'s Desk`, assignedAgent.emoji, zone.center.col, zone.center.row, 0.5);
         continue;
       }
     }
     drawZoneLabel(ctx, zone.label, zone.emoji, zone.center.col, zone.center.row, 0.5);
+  }
+
+  if (agentCount > 6) {
+    drawZoneLabel(ctx, 'Collab Pods', '🫧', 5, 13, 0.55);
   }
 }
 
@@ -364,60 +473,81 @@ export function renderFrame(
   height: number,
   state: OfficeState,
   config: RenderConfig,
-): void {
+): OfficeChoreographyPlan {
   renderCache.incrementFrame();
 
   // Resize check - initialize off-screen canvases if needed
-  if (renderCache.getWidth() !== width) {
+  if (renderCache.getWidth() !== width || renderCache.getHeight() !== height) {
     renderCache.resize(width, height);
   }
 
   const agentCount = config.agents.length;
+  renderCache.syncEnvironment(agentCount, state.dayNightPhase);
 
-  // Layer 1: Background (cached, only redraws on resize/phase change)
+  const plan = buildOfficeChoreography(state, config.agents, config.agentStates, {
+    filterMode: config.filterMode,
+    selectedAgentId: config.selectedAgentId,
+    hoveredAgentId: config.hoveredAgentId,
+    showBeams: config.showBeams ?? true,
+    showHudLabels: config.showHudLabels ?? false,
+  });
+
+  const canComposite = typeof ctx.drawImage === 'function';
+
+  // Layer 1: Background
   const bgLayer = renderCache.getLayer('background');
-  if (bgLayer?.dirty && bgLayer.ctx) {
-    renderBackgroundLayer(bgLayer.ctx, width, height, state.dayNightPhase);
-    bgLayer.dirty = false;
-  }
-
-  // Layer 2: Floor (cached)
-  const floorLayer = renderCache.getLayer('floor');
-  if (floorLayer?.dirty && floorLayer.ctx) {
-    renderFloorLayer(floorLayer.ctx, agentCount);
-    floorLayer.dirty = false;
-  }
-
-  // Composite cached layers to main canvas
-  if (bgLayer?.canvas) {
+  if (bgLayer?.ctx && bgLayer.canvas && canComposite) {
+    if (bgLayer.dirty) {
+      renderBackgroundLayer(bgLayer.ctx, width, height, state.dayNightPhase);
+      bgLayer.dirty = false;
+    }
     ctx.drawImage(bgLayer.canvas, 0, 0);
+  } else {
+    renderBackgroundLayer(ctx, width, height, state.dayNightPhase);
   }
-  if (floorLayer?.canvas) {
+
+  // Layer 2: Floor
+  const floorLayer = renderCache.getLayer('floor');
+  if (floorLayer?.ctx && floorLayer.canvas && canComposite) {
+    if (floorLayer.dirty) {
+      floorLayer.ctx.clearRect(0, 0, width, height);
+      renderFloorLayer(floorLayer.ctx, agentCount);
+      floorLayer.dirty = false;
+    }
     ctx.drawImage(floorLayer.canvas, 0, 0);
+  } else {
+    renderFloorLayer(ctx, agentCount);
   }
 
   // Layer 3: Furniture (low priority, frame skip)
   const furnLayer = renderCache.getLayer('furniture');
-  if (renderCache.shouldRenderLayer('furniture')) {
-    if (furnLayer?.ctx) {
+  if (furnLayer?.ctx && furnLayer.canvas && canComposite) {
+    if (renderCache.shouldRenderLayer('furniture')) {
       furnLayer.ctx.clearRect(0, 0, width, height);
       renderFurnitureLayer(furnLayer.ctx, agentCount, state.tick);
+      furnLayer.dirty = false;
     }
-  }
-  if (furnLayer?.canvas) {
     ctx.drawImage(furnLayer.canvas, 0, 0);
+  } else {
+    renderFurnitureLayer(ctx, agentCount, state.tick);
   }
 
   // Layer 4: Characters (high priority, every frame)
-  const charDirtyRects = renderCharacterLayer(ctx, state, config);
+  const charDirtyRects = renderCharacterLayer(ctx, state, config, plan.agents);
 
-  // Zone labels (render on top of characters)
-  renderZoneLabels(ctx, agentCount, config);
+  // Zone labels
+  renderZoneLabels(ctx, agentCount, config, plan);
 
-  // Layer 5: Effects (high priority)
+  // Layer 4.5: Coordinator ↔ Subagent signal beams & traveling energy packets
+  renderBeamsLayer(ctx, plan.beams, state.tick);
+
+  // Layer 5: Effects (particles + speech bubbles)
   const effectDirtyRects = renderEffectsLayer(ctx, state.particles, state.bubbles);
 
-  // Layer 6: UI (high priority, every frame)
+  // Layer 5.5: Crisp floating pixel HUD tags (live tool / status micro-pills)
+  renderHudPillsLayer(ctx, plan.agents, Boolean(config.showHudLabels));
+
+  // Layer 6: UI (night overlay + header)
   renderUILayer(ctx, width, height, state, config);
 
   // Store dirty rects for next frame optimization
@@ -425,6 +555,8 @@ export function renderFrame(
   for (const rect of [...charDirtyRects, ...effectDirtyRects]) {
     renderCache.markDirty(rect);
   }
+
+  return plan;
 }
 
 // ============================================================================
@@ -441,6 +573,14 @@ export function prepareRenderData(state: OfficeState, config: RenderConfig): {
   }>;
   dirtyRects: DirtyRect[];
 } {
+  const plan = buildOfficeChoreography(state, config.agents, config.agentStates, {
+    filterMode: config.filterMode,
+    selectedAgentId: config.selectedAgentId,
+    hoveredAgentId: config.hoveredAgentId,
+    showBeams: config.showBeams ?? true,
+    showHudLabels: config.showHudLabels ?? false,
+  });
+
   const drawables: Array<{
     id: string;
     type: 'agent' | 'owner';
@@ -450,17 +590,16 @@ export function prepareRenderData(state: OfficeState, config: RenderConfig): {
   }> = [];
   const dirtyRects: DirtyRect[] = [];
 
-  // Prepare agent drawables
-  for (const runtime of state.agents) {
-    const sp = gridToScreen(runtime.pos);
-    const bounds = { x: sp.x - 32, y: sp.y - 64, width: 64, height: 80 };
+  for (const ca of plan.visibleAgents) {
+    const sp = ca.screenPos;
+    const bounds = { x: sp.x - 32, y: sp.y - 68, width: 64, height: 86 };
 
     drawables.push({
-      id: runtime.id,
+      id: ca.id,
       type: 'agent',
-      depth: runtime.pos.row + runtime.pos.col,
+      depth: ca.pos.row + ca.pos.col,
       bounds,
-      pos: runtime.pos,
+      pos: ca.pos,
     });
 
     dirtyRects.push({ ...bounds, priority: 'high' });
