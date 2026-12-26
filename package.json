@@ -1,7 +1,7 @@
 {
   "name": "@openclaw/agent-monitor",
-  "version": "0.1.0",
-  "description": "Real-time AI agent visualization & monitoring dashboard for OpenClaw — pixel-art office, 18 behaviors, chat, 4 themes",
+  "version": "0.2.0",
+  "description": "Multi-Agent Subagent Flow, Workflow DAG & FinOps Command Center — 21-state semantic execution tracing, multi-runtime observability (OpenClaw, Claude Code, Copilot CLI, Codex, OTLP), subtree cost economics & pixel-art office",
   "type": "module",
   "scripts": {
     "dev": "next dev",
@@ -15,12 +15,19 @@
   },
   "keywords": [
     "openclaw",
-    "agent",
-    "monitor",
-    "dashboard",
+    "multi-agent",
+    "subagent",
+    "observability",
+    "workflow-dag",
+    "finops",
+    "opentelemetry",
+    "otlp",
+    "claude-code",
+    "copilot-cli",
+    "codex",
     "pixel-art",
-    "ai",
-    "visualization"
+    "ai-agents",
+    "dashboard"
   ],
   "license": "MIT",
   "repository": {
